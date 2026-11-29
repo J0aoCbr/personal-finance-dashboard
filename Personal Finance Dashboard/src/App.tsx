@@ -58,11 +58,26 @@ const colors: Record<CategoryKey, string[]> = {
   goals: ["#2c805c", "#62a685", "#a6cdb9", "#d9dfdc"],
 };
 
+const FIRST_YEAR = 2024;
+const LAST_YEAR = 2030;
+const yearOptions = Array.from({ length: LAST_YEAR - FIRST_YEAR + 1 }, (_, i) => FIRST_YEAR + i);
+
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
+// Data padrão do formulário: hoje, se estiver vendo o mês atual; senão o dia 1 do mês exibido.
+function defaultDateFor(month: number, year: number) {
+  const now = new Date();
+  if (now.getMonth() === month && now.getFullYear() === year) {
+    return `${year}-${pad2(month + 1)}-${pad2(now.getDate())}`;
+  }
+  return `${year}-${pad2(month + 1)}-01`;
+}
+
 const blankItem: FinanceItem = {
   id: "",
   name: "",
   amount: 0,
-  date: "2025-06-24",
+  date: "",
   type: "",
   status: "pending",
   paymentMethod: "",
@@ -287,8 +302,8 @@ function ChartTooltip({
 function App() {
   const [data, setData] = useState<FinanceStore>(loadData);
   const [selected, setSelected] = useState<CategoryKey>("income");
-  const [month, setMonth] = useState(5);
-  const [year, setYear] = useState(2025);
+  const [month, setMonth] = useState(() => new Date().getMonth());
+  const [year, setYear] = useState(() => new Date().getFullYear());
   const [modal, setModal] = useState<"form" | "details" | "quick" | null>(null);
   const [modalCategory, setModalCategory] = useState<CategoryKey>("income");
   const [editing, setEditing] = useState<FinanceItem | null>(null);
@@ -399,7 +414,7 @@ function App() {
       id: editing?.id ?? `${modalCategory}-${Date.now()}`,
       name: String(values.get("name")),
       amount,
-      date: String(values.get("date") || "2025-06-24"),
+      date: String(values.get("date") || defaultDateFor(month, year)),
       type: String(values.get("type") || "Outros"),
       notes: String(values.get("notes") || ""),
       status: String(values.get("status") || "pending") as "paid" | "pending",
@@ -423,6 +438,13 @@ function App() {
     }));
     setSelected(modalCategory);
     setModal(null);
+    if (modalCategory !== "investments" && modalCategory !== "goals") {
+      const saved = new Date(`${item.date}T12:00:00`);
+      if (!Number.isNaN(saved.getTime())) {
+        setMonth(saved.getMonth());
+        setYear(saved.getFullYear());
+      }
+    }
     flash(editing ? "Registro atualizado com sucesso." : "Registro adicionado com sucesso.");
   };
 
@@ -512,8 +534,10 @@ function App() {
               onChange={(event) => setYear(Number(event.target.value))}
               aria-label="Ano"
             >
-              {[2024, 2025, 2026].map((value) => (
-                <option key={value}>{value}</option>
+              {yearOptions.map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
               ))}
             </select>
           </div>
@@ -723,7 +747,7 @@ function App() {
         >
           <FinanceForm
             category={modalCategory}
-            item={editing ?? blankItem}
+            item={editing ?? { ...blankItem, date: defaultDateFor(month, year) }}
             onSubmit={saveItem}
             onCancel={() => setModal(null)}
           />
