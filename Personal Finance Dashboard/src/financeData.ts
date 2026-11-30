@@ -25,6 +25,8 @@ export type FinanceItem = {
   contributions?: number;
   target?: number;
   targetDate?: string;
+  paidMonths?: string[];
+  endDate?: string;
 };
 
 export type FinanceStore = Record<CategoryKey, FinanceItem[]>;
