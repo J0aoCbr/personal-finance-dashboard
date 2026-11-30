@@ -73,6 +73,79 @@ function defaultDateFor(month: number, year: number) {
   return `${year}-${pad2(month + 1)}-01`;
 }
 
+type ViewItem = FinanceItem & { installmentIndex?: number };
+type PeriodStore = Record<CategoryKey, ViewItem[]>;
+
+const ymOf = (value: string) => value.slice(0, 7);
+const monthKey = (year: number, month: number) => `${year}-${pad2(month + 1)}`;
+const monthNumber = (value?: string) => {
+  if (!value || value.length < 7) return NaN;
+  return Number(value.slice(0, 4)) * 12 + Number(value.slice(5, 7)) - 1;
+};
+const dayOf = (value?: string) => Number(value?.slice(8, 10)) || 1;
+
+// Mesma data (dia) dentro do mês exibido, respeitando meses mais curtos.
+function dayInMonth(value: string | undefined, month: number, year: number) {
+  const last = new Date(year, month + 1, 0).getDate();
+  return `${monthKey(year, month)}-${pad2(Math.min(dayOf(value), last))}`;
+}
+
+// Meses em que uma despesa fixa foi paga (compatível com registros antigos).
+function paidMonthsOf(item: FinanceItem): string[] {
+  if (item.paidMonths) return item.paidMonths;
+  return item.status === "paid" && item.date ? [ymOf(item.date)] : [];
+}
+
+// Quais registros aparecem no mês/ano selecionado.
+// - Receitas e variáveis: só no mês da data.
+// - Fixas: do mês de início em diante (até o fim, se houver).
+// - Parcelamentos: do primeiro vencimento até a última parcela.
+// - Investimentos e metas: sempre.
+function itemsInPeriod(
+  category: CategoryKey,
+  items: FinanceItem[],
+  month: number,
+  year: number,
+): ViewItem[] {
+  if (category === "investments" || category === "goals") return items;
+  const current = year * 12 + month;
+  if (category === "income" || category === "variable") {
+    return items.filter((item) => monthNumber(item.date) === current);
+  }
+  const key = monthKey(year, month);
+  const result: ViewItem[] = [];
+  items.forEach((item) => {
+    if (category === "fixed") {
+      const start = monthNumber(item.date);
+      if (Number.isNaN(start) || current < start) return;
+      const end = monthNumber(item.endDate);
+      if (!Number.isNaN(end) && current > end) return;
+      if (item.recurrence === "Anual" && (current - start) % 12 !== 0) return;
+      const date = dayInMonth(item.date, month, year);
+      result.push({
+        ...item,
+        date,
+        dueDate: date,
+        status: paidMonthsOf(item).includes(key) ? "paid" : "pending",
+      });
+      return;
+    }
+    const first = item.firstDueDate || item.date;
+    const index = current - monthNumber(first);
+    const count = item.installmentCount ?? 1;
+    if (Number.isNaN(index) || index < 0 || index >= count) return;
+    const date = dayInMonth(first, month, year);
+    result.push({
+      ...item,
+      date,
+      dueDate: date,
+      installmentIndex: index,
+      status: index < (item.paidInstallments ?? 0) ? "paid" : "pending",
+    });
+  });
+  return result;
+}
+
 const blankItem: FinanceItem = {
   id: "",
   name: "",
@@ -196,10 +269,36 @@ function formatDate(value?: string) {
   return value.split("-").reverse().join("/");
 }
 
+const STORAGE_KEY = "my-finance-data-v1";
+const DATES_FIXED_KEY = "my-finance-dates-fixed-v2";
+
+// Registros criados antes da correção foram salvos com a data fixa 24/06/2025.
+// O id guarda o momento da criação, então recuperamos a data real a partir dele.
+function repairBugDates(store: FinanceStore): FinanceStore {
+  const fixed = {} as FinanceStore;
+  categoryOrder.forEach((key) => {
+    fixed[key] = (store[key] ?? []).map((item) => {
+      const match = /-(\d{13})$/.exec(item.id);
+      if (!match || item.date !== "2025-06-24") return item;
+      const created = new Date(Number(match[1]));
+      const date = `${created.getFullYear()}-${pad2(created.getMonth() + 1)}-${pad2(created.getDate())}`;
+      if (ymOf(date) === "2025-06") return item;
+      return {
+        ...item,
+        date,
+        firstDueDate: item.firstDueDate === "2025-06-24" ? date : item.firstDueDate,
+      };
+    });
+  });
+  return fixed;
+}
+
 function loadData(): FinanceStore {
   try {
-    const stored = localStorage.getItem("my-finance-data-v1");
-    return stored ? JSON.parse(stored) : initialData;
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (!stored) return initialData;
+    const parsed = JSON.parse(stored) as FinanceStore;
+    return localStorage.getItem(DATES_FIXED_KEY) ? parsed : repairBugDates(parsed);
   } catch {
     return initialData;
   }
@@ -311,19 +410,16 @@ function App() {
   const [toast, setToast] = useState("");
 
   useEffect(() => {
-    localStorage.setItem("my-finance-data-v1", JSON.stringify(data));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    localStorage.setItem(DATES_FIXED_KEY, "1");
   }, [data]);
 
+  const periodKey = monthKey(year, month);
+
   const periodData = useMemo(() => {
-    const result = {} as FinanceStore;
+    const result = {} as PeriodStore;
     categoryOrder.forEach((key) => {
-      result[key] =
-        key === "investments" || key === "goals"
-          ? data[key]
-          : data[key].filter((item) => {
-              const date = new Date(`${item.date}T12:00:00`);
-              return date.getMonth() === month && date.getFullYear() === year;
-            });
+      result[key] = itemsInPeriod(key, data[key], month, year);
     });
     return result;
   }, [data, month, year]);
@@ -348,10 +444,9 @@ function App() {
       acc + Math.max(0, (item.totalValue ?? 0) - (item.paidInstallments ?? 0) * item.amount),
     0,
   );
-  const contributions = periodData.investments.reduce(
-    (acc, item) => acc + (item.contributions ?? 0),
-    0,
-  );
+  const contributions = periodData.investments
+    .filter((item) => ymOf(item.date) === periodKey)
+    .reduce((acc, item) => acc + (item.contributions ?? 0), 0);
   const availableBalance =
     totals.income - fixedPaid - totals.variable - installmentsPaid - contributions;
   const goalsSaved = sum("goals");
@@ -382,7 +477,7 @@ function App() {
 
   const openForm = (category: CategoryKey, item?: FinanceItem) => {
     setModalCategory(category);
-    setEditing(item ?? null);
+    setEditing(item ? (data[category].find((entry) => entry.id === item.id) ?? item) : null);
     setModal("form");
   };
 
@@ -429,7 +524,13 @@ function App() {
       contributions: Number(values.get("contributions")) || 0,
       target,
       targetDate: String(values.get("targetDate") || ""),
+      endDate: String(values.get("endDate") || ""),
     };
+    if (modalCategory === "fixed") {
+      const target = editing ? periodKey : ymOf(item.date);
+      const kept = (editing ? paidMonthsOf(editing) : []).filter((entry) => entry !== target);
+      item.paidMonths = item.status === "paid" ? [...kept, target] : kept;
+    }
     setData((current) => ({
       ...current,
       [modalCategory]: editing
@@ -438,8 +539,9 @@ function App() {
     }));
     setSelected(modalCategory);
     setModal(null);
-    if (modalCategory !== "investments" && modalCategory !== "goals") {
-      const saved = new Date(`${item.date}T12:00:00`);
+    if (!editing && modalCategory !== "investments" && modalCategory !== "goals") {
+      const anchor = modalCategory === "installments" ? item.firstDueDate || item.date : item.date;
+      const saved = new Date(`${anchor}T12:00:00`);
       if (!Number.isNaN(saved.getTime())) {
         setMonth(saved.getMonth());
         setYear(saved.getFullYear());
@@ -449,6 +551,12 @@ function App() {
   };
 
   const removeItem = (category: CategoryKey, id: string) => {
+    if (
+      (category === "fixed" || category === "installments") &&
+      !window.confirm("Este registro se repete nos meses. Remover de todos os meses?")
+    ) {
+      return;
+    }
     setData((current) => ({
       ...current,
       [category]: current[category].filter((item) => item.id !== id),
@@ -456,24 +564,58 @@ function App() {
     flash("Registro removido.");
   };
 
-  const markPaid = (category: CategoryKey, item: FinanceItem) => {
+  const markPaid = (category: CategoryKey, item: ViewItem) => {
     setData((current) => ({
       ...current,
-      [category]: current[category].map((entry) =>
+      [category]: current[category].map((entry) => {
+        if (entry.id !== item.id) return entry;
+        if (category === "installments") {
+          return {
+            ...entry,
+            status: "paid",
+            paidInstallments: Math.min(
+              entry.installmentCount ?? 1,
+              Math.max(entry.paidInstallments ?? 0, (item.installmentIndex ?? 0) + 1),
+            ),
+          };
+        }
+        return {
+          ...entry,
+          status: "paid",
+          paidMonths: Array.from(new Set([...paidMonthsOf(entry), periodKey])),
+        };
+      }),
+    }));
+    flash("Pagamento confirmado.");
+  };
+
+  const payNextInstallment = (item: FinanceItem) => {
+    setData((current) => ({
+      ...current,
+      installments: current.installments.map((entry) =>
         entry.id === item.id
           ? {
               ...entry,
               status: "paid",
-              paidInstallments:
-                category === "installments"
-                  ? Math.min(entry.installmentCount ?? 1, (entry.paidInstallments ?? 0) + 1)
-                  : entry.paidInstallments,
+              paidInstallments: Math.min(
+                entry.installmentCount ?? 1,
+                (entry.paidInstallments ?? 0) + 1,
+              ),
             }
           : entry,
       ),
     }));
     flash("Pagamento confirmado.");
   };
+
+  const formItem: FinanceItem = editing
+    ? modalCategory === "fixed"
+      ? {
+          ...editing,
+          status: paidMonthsOf(editing).includes(periodKey) ? "paid" : "pending",
+        }
+      : editing
+    : { ...blankItem, date: defaultDateFor(month, year) };
 
   const adjustGoal = (item: FinanceItem, delta: number) => {
     setData((current) => ({
@@ -747,7 +889,7 @@ function App() {
         >
           <FinanceForm
             category={modalCategory}
-            item={editing ?? { ...blankItem, date: defaultDateFor(month, year) }}
+            item={formItem}
             onSubmit={saveItem}
             onCancel={() => setModal(null)}
           />
@@ -783,6 +925,9 @@ function App() {
                     <p className="truncate text-sm font-semibold">{item.name}</p>
                     <p className="mt-0.5 text-[10px] text-[#8a9490]">
                       {item.type} · {formatDate(item.date)}
+                      {item.installmentIndex !== undefined
+                        ? ` · Parcela ${item.installmentIndex + 1}/${item.installmentCount ?? 1}`
+                        : ""}
                       {item.status ? ` · ${item.status === "paid" ? "Pago" : "Pendente"}` : ""}
                     </p>
                   </div>
@@ -816,7 +961,7 @@ function App() {
                     {expandedId === item.id && (
                       <InstallmentList
                         item={item}
-                        onMarkPaid={() => markPaid("installments", item)}
+                        onMarkPaid={() => payNextInstallment(item)}
                       />
                     )}
                   </div>
@@ -935,6 +1080,40 @@ function Field({
   );
 }
 
+type CalcField = "amount" | "total" | "count";
+const toNumber = (value: string) => Number(String(value).replace(",", "."));
+const round2 = (value: number) => String(Math.round(value * 100) / 100);
+
+// Parcelamento: preenchendo dois dos três campos, o terceiro é calculado.
+function useInstallmentCalc(item: FinanceItem) {
+  const [values, setValues] = useState({
+    amount: item.amount ? String(item.amount) : "",
+    total: item.totalValue ? String(item.totalValue) : "",
+    count: item.installmentCount ? String(item.installmentCount) : "",
+  });
+  const [recent, setRecent] = useState<CalcField[]>(["amount", "count"]);
+
+  const change = (field: CalcField, value: string) => {
+    const nextRecent = [field, ...recent.filter((entry) => entry !== field)].slice(0, 2);
+    const next = { ...values, [field]: value };
+    const derived = (["amount", "total", "count"] as CalcField[]).find(
+      (entry) => !nextRecent.includes(entry),
+    )!;
+    const amount = toNumber(next.amount);
+    const total = toNumber(next.total);
+    const count = toNumber(next.count);
+    if (derived === "total" && amount > 0 && count > 0) next.total = round2(amount * count);
+    else if (derived === "amount" && total > 0 && count > 0) next.amount = round2(total / count);
+    else if (derived === "count" && total > 0 && amount > 0) {
+      next.count = String(Math.max(1, Math.round(total / amount)));
+    }
+    setValues(next);
+    setRecent(nextRecent);
+  };
+
+  return { values, change };
+}
+
 function FinanceForm({
   category,
   item,
@@ -946,6 +1125,7 @@ function FinanceForm({
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onCancel: () => void;
 }) {
+  const calc = useInstallmentCalc(item);
   return (
     <form onSubmit={onSubmit} className="finance-form">
       <div className="form-grid">
@@ -980,11 +1160,24 @@ function FinanceForm({
             min="0.01"
             step="0.01"
             required
-            defaultValue={item.amount || ""}
             placeholder="0,00"
+            {...(category === "installments"
+              ? {
+                  value: calc.values.amount,
+                  onChange: (event) => calc.change("amount", event.target.value),
+                }
+              : { defaultValue: item.amount || "" })}
           />
         </Field>
-        <Field label={category === "fixed" ? "Vencimento" : "Data"}>
+        <Field
+          label={
+            category === "fixed"
+              ? "Vencimento"
+              : category === "installments"
+                ? "Data da compra"
+                : "Data"
+          }
+        >
           <input name="date" type="date" required defaultValue={item.date} />
         </Field>
         <Field
@@ -1019,22 +1212,30 @@ function FinanceForm({
                 <option>Anual</option>
               </select>
             </Field>
-            <Field label="Status">
+            <Field label="Status neste mês">
               <select name="status" defaultValue={item.status}>
                 <option value="pending">Pendente</option>
                 <option value="paid">Pago</option>
               </select>
             </Field>
+            <Field label="Encerra em (opcional)">
+              <input name="endDate" type="date" defaultValue={item.endDate} />
+            </Field>
           </>
         )}
         {category === "installments" && (
           <>
+            <p className="col-span-2 text-[10px] text-[#8a9490]">
+              Preencha dois destes campos (valor da parcela, número de parcelas ou valor total) e o
+              terceiro é calculado automaticamente.
+            </p>
             <Field label="Valor total da compra">
               <input
                 name="totalValue"
                 type="number"
                 step="0.01"
-                defaultValue={item.totalValue || ""}
+                value={calc.values.total}
+                onChange={(event) => calc.change("total", event.target.value)}
               />
             </Field>
             <Field label="Número de parcelas">
@@ -1042,7 +1243,9 @@ function FinanceForm({
                 name="installmentCount"
                 type="number"
                 min="1"
-                defaultValue={item.installmentCount || 1}
+                placeholder="1"
+                value={calc.values.count}
+                onChange={(event) => calc.change("count", event.target.value)}
               />
             </Field>
             <Field label="Parcelas já pagas">
@@ -1055,12 +1258,6 @@ function FinanceForm({
             </Field>
             <Field label="Primeiro vencimento">
               <input name="firstDueDate" type="date" defaultValue={item.firstDueDate} />
-            </Field>
-            <Field label="Status da parcela atual">
-              <select name="status" defaultValue={item.status}>
-                <option value="pending">Pendente</option>
-                <option value="paid">Pago</option>
-              </select>
             </Field>
           </>
         )}
